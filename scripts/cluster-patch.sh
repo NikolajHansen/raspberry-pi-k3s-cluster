@@ -60,6 +60,18 @@ if [[ "$yes" != true && "$check" != true ]]; then
   [[ "$answer" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
 fi
 
+# Unlock Bitwarden once and export the session so both playbook runs reuse it (no second prompt).
+if ! bw status 2>/dev/null | grep -q '"status":"unlocked"'; then
+  for attempt in 1 2 3; do
+    if BW_SESSION=$(bw unlock --raw) && [[ -n "$BW_SESSION" ]]; then
+      export BW_SESSION
+      break
+    fi
+    echo "Unlock failed (attempt $attempt/3)" >&2
+    [[ $attempt -eq 3 ]] && exit 1
+  done
+fi
+
 k3s-ansible os-upgrade.yml "${args[@]}"
 
 if [[ -n "$k3s_version" ]]; then
