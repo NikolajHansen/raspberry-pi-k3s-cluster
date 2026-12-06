@@ -57,11 +57,14 @@
           check_mode: no
           failed_when: not_ready.stdout | int > 0
 
-        - name: Back up the k3s datastore
+        # sqlite is in use while k3s runs, so stop it for a consistent copy; restart if the copy fails
+        - name: Back up the k3s datastore (k3s stopped briefly)
           shell: |
+            set -e
             mkdir -p /var/backups/k3s-upgrade
-            tar -czf /var/backups/k3s-upgrade/db-{{ current.stdout | regex_replace('[^0-9A-Za-z.]', '_') }}-{{ ansible_date_time.iso8601_basic_short }}.tar.gz \
-              -C /var/lib/rancher/k3s/server db
+            systemctl stop k3s
+            tar -czf /var/backups/k3s-upgrade/db-{{ current.stdout | regex_replace('[^0-9A-Za-z.]', '_') }}-{{ ansible_facts['date_time']['iso8601_basic_short'] }}.tar.gz \
+              -C /var/lib/rancher/k3s/server db || { systemctl start k3s; exit 1; }
           when: not ansible_check_mode
 
         - name: Install k3s server {{ k3s_version }}
