@@ -83,6 +83,16 @@ k3s-ansible os-upgrade.yml --limit master01 -e upgrade_master=true
 
 `os-upgrade.yml` upgrades one node at a time (cordon, drain, `apt dist-upgrade`, reboot, wait for Ready, uncordon) and stays on the current Debian release. Back up first (`k3s etcd-snapshot save` on the master and `scripts/lyrion-backup.sh`). Lyrion uses `hostNetwork`, so point players at `lyrion.<domain>`, which follows the MetalLB VIP, not at a node IP.
 
+`k3s-upgrade.yml` does a rolling k3s upgrade (control plane first, then workers with drain/uncordon). It needs `-e k3s_version=vX.Y.Z+k3sN`, refuses to skip a minor version, skips nodes already on the target, and copies the sqlite datastore to `/var/backups/k3s-upgrade` before touching the control plane. Afterwards set `k3s_version` in `~/k3s-site.yml`.
+
+`scripts/cluster-patch.sh` runs `os-upgrade.yml` and then `k3s-upgrade.yml` in sequence (`--limit`, `--master`, `--k3s-version`, `--check`, `--yes`; see the script header):
+
+```bash
+scripts/cluster-patch.sh --limit master01 --master --k3s-version v1.35.6+k3s1   # control plane
+scripts/cluster-patch.sh --limit node01 --k3s-version v1.35.6+k3s1              # canary worker
+scripts/cluster-patch.sh --k3s-version v1.35.6+k3s1                             # remaining workers
+```
+
 `os-release-upgrade.yml` does the bookworm to trixie release upgrade. It is not officially supported by Raspberry Pi, so it requires `-e release_upgrade=true`, a fully patched node and a `--limit`. Try it on one worker first (`--limit node01`); the control plane additionally needs `-e upgrade_master=true`.
 
 ## Roadmap

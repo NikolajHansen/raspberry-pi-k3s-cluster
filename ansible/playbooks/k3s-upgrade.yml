@@ -1,0 +1,196 @@
+# Rolling k3s (Kubernetes) version upgrade.
+#
+# Control plane first (agents must never be newer than the server), then workers one at a
+# time: cordon, drain, install new k3s, wait for Ready, uncordon. Nodes already on the
+# target version are skipped, so the playbook can be re-run safely.
+#
+# Requires -e k3s_version=<version>; skipping more than one minor version is refused.
+#
+# Control plane:  k3s-ansible k3s-upgrade.yml --limit master01 -e k3s_version=v1.35.6+k3s1 -e upgrade_master=true
+# Canary worker:  k3s-ansible k3s-upgrade.yml --limit node01 -e k3s_version=v1.35.6+k3s1
+# All workers:    k3s-ansible k3s-upgrade.yml -e k3s_version=v1.35.6+k3s1
+#
+# The control plane DB (sqlite) is copied to /var/backups/k3s-upgrade before the upgrade.
+# Also run scripts/lyrion-backup.sh. After a successful run, set k3s_version in ~/k3s-site.yml
+# so a re-provision installs the same version.
+
+- name: Upgrade k3s on the control plane
+  hosts: masters
+  serial: 1
+  any_errors_fatal: true
+  become: yes
+  vars:
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    master_ip: "{{ ansible_host }}"
+  tasks:
+    - name: Require a target version
+      assert:
+        that: k3s_version is defined and k3s_version is match('^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+        fail_msg: "Set -e k3s_version=vX.Y.Z+k3sN (for example v1.35.6+k3s1)."
+      run_once: true
+
+    - name: Skip unless explicitly requested
+      meta: end_host
+      when: not (upgrade_master | default(false) | bool)
+
+    - name: Get installed k3s version
+      shell: k3s --version | awk 'NR==1 {print $3}'
+      register: current
+      changed_when: false
+      check_mode: no
+
+    - name: Refuse to skip a minor version
+      assert:
+        that: >-
+          (k3s_version.split('.')[1] | int) - (current.stdout.split('.')[1] | int) in [0, 1]
+          and (k3s_version.split('.')[0] == current.stdout.split('.')[0])
+        fail_msg: "{{ current.stdout }} -> {{ k3s_version }} skips a minor version or goes backwards; upgrade one minor at a time."
+
+    - name: Upgrade control plane
+      when: current.stdout != k3s_version
+      block:
+        - name: Require every node to be Ready before upgrading
+          shell: >
+            kubectl --kubeconfig {{ kubeconfig }} get nodes --no-headers | awk '$2 != "Ready"' | wc -l
+          register: not_ready
+          changed_when: false
+          check_mode: no
+          failed_when: not_ready.stdout | int > 0
+
+        # sqlite is in use while k3s runs, so stop it for a consistent copy; restart if the copy fails
+        - name: Back up the k3s datastore (k3s stopped briefly)
+          shell: |
+            set -e
+            mkdir -p /var/backups/k3s-upgrade
+            systemctl stop k3s
+            tar -czf /var/backups/k3s-upgrade/db-{{ current.stdout | regex_replace('[^0-9A-Za-z.]', '_') }}-{{ ansible_facts['date_time']['iso8601_basic_short'] }}.tar.gz \
+              -C /var/lib/rancher/k3s/server db || { systemctl start k3s; exit 1; }
+          when: not ansible_check_mode
+
+        - name: Install k3s server {{ k3s_version }}
+          shell: >
+            curl -sfL https://get.k3s.io | sh -s - server
+            --bind-address {{ master_ip }}
+            --node-ip {{ master_ip }}
+            --cluster-dns 10.43.0.10
+          environment:
+            INSTALL_K3S_VERSION: "{{ k3s_version }}"
+          when: not ansible_check_mode
+
+        - name: Wait for API to be ready
+          command: kubectl --kubeconfig {{ kubeconfig }} get --raw /readyz
+          register: readyz
+          until: readyz.stdout == 'ok'
+          retries: 30
+          delay: 10
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Verify server version
+          shell: k3s --version | awk 'NR==1 {print $3}'
+          register: after
+          changed_when: false
+          failed_when: after.stdout != k3s_version
+          when: not ansible_check_mode
+
+- name: Upgrade k3s on workers one at a time
+  hosts: workers
+  serial: 1
+  any_errors_fatal: true
+  become: yes
+  vars:
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    master: "{{ groups['masters'][0] }}"
+  tasks:
+    - name: Require a target version
+      assert:
+        that: k3s_version is defined and k3s_version is match('^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+        fail_msg: "Set -e k3s_version=vX.Y.Z+k3sN (for example v1.35.6+k3s1)."
+
+    - name: Get installed k3s version
+      shell: k3s --version | awk 'NR==1 {print $3}'
+      register: current
+      changed_when: false
+      check_mode: no
+
+    - name: Upgrade this worker
+      when: current.stdout != k3s_version
+      block:
+        - name: Get control plane k3s version
+          shell: k3s --version | awk 'NR==1 {print $3}'
+          delegate_to: "{{ master }}"
+          register: server_version
+          changed_when: false
+          check_mode: no
+
+        - name: Refuse to make a worker newer than the control plane
+          assert:
+            that: server_version.stdout == k3s_version
+            fail_msg: "Control plane is {{ server_version.stdout }}; upgrade it to {{ k3s_version }} first."
+
+        - name: Resolve Kubernetes node name
+          command: kubectl --kubeconfig {{ kubeconfig }} get nodes -o name
+          delegate_to: "{{ master }}"
+          register: node_list
+          changed_when: false
+          check_mode: no
+
+        - name: Set node name
+          set_fact:
+            k8s_node: "{{ (node_list.stdout_lines | select('search', '/' ~ inventory_hostname ~ '(\\.|$)') | first) | regex_replace('^node/', '') }}"
+
+        - name: Require every node to be Ready before touching this one
+          shell: >
+            kubectl --kubeconfig {{ kubeconfig }} get nodes --no-headers | awk '$2 != "Ready"' | wc -l
+          delegate_to: "{{ master }}"
+          register: not_ready
+          changed_when: false
+          check_mode: no
+          failed_when: not_ready.stdout | int > 0
+
+        - name: Fetch join token
+          slurp:
+            src: /var/lib/rancher/k3s/server/node-token
+          delegate_to: "{{ master }}"
+          register: token_raw
+          no_log: true
+          check_mode: no
+
+        - name: Cordon and drain
+          command: >
+            kubectl --kubeconfig {{ kubeconfig }} drain {{ k8s_node }}
+            --ignore-daemonsets --delete-emptydir-data --timeout=300s
+          delegate_to: "{{ master }}"
+          when: not ansible_check_mode
+
+        - name: Install k3s agent {{ k3s_version }}
+          shell: >
+            curl -sfL https://get.k3s.io | sh -s - agent
+            --server https://{{ hostvars[master].ansible_host }}:6443
+            --token "{{ token_raw.content | b64decode | trim }}"
+          environment:
+            INSTALL_K3S_VERSION: "{{ k3s_version }}"
+          no_log: true
+          when: not ansible_check_mode
+
+        - name: Wait for node to be Ready
+          command: kubectl --kubeconfig {{ kubeconfig }} get node {{ k8s_node }} --no-headers
+          delegate_to: "{{ master }}"
+          register: node_state
+          until: "' Ready' in node_state.stdout and 'NotReady' not in node_state.stdout"
+          retries: 30
+          delay: 10
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Verify agent version
+          shell: k3s --version | awk 'NR==1 {print $3}'
+          register: after
+          changed_when: false
+          failed_when: after.stdout != k3s_version
+          when: not ansible_check_mode
+
+        - name: Uncordon
+          command: kubectl --kubeconfig {{ kubeconfig }} uncordon {{ k8s_node }}
+          delegate_to: "{{ master }}"
+          when: not ansible_check_mode

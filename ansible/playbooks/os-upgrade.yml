@@ -1,4 +1,5 @@
 # Rolling OS patch upgrade (stays on the current Debian release, no release upgrade).
+# Idempotent: nodes with nothing pending (and no reboot-required flag) are not drained or rebooted.
 #
 # One node at a time: cordon, drain, apt dist-upgrade, reboot, wait for Ready, uncordon.
 # Workers run first; the control plane runs only with -e upgrade_master=true.
@@ -39,44 +40,69 @@
       check_mode: no
       failed_when: not_ready.stdout | int > 0
 
-    - name: Cordon and drain
-      command: >
-        kubectl --kubeconfig {{ kubeconfig }} drain {{ k8s_node }}
-        --ignore-daemonsets --delete-emptydir-data --timeout=300s
-      delegate_to: "{{ master }}"
-      when: not ansible_check_mode
+    - name: Retire the legacy Kubernetes apt repo (v1.29 signature rejected by Debian 13; k3s does not use it)
+      command: mv /etc/apt/sources.list.d/kubernetes.list /var/backups/kubernetes.list.disabled
+      args:
+        removes: /etc/apt/sources.list.d/kubernetes.list
 
-    - name: Upgrade packages
+    - name: Refresh apt cache
       apt:
         update_cache: yes
-        upgrade: dist
-        autoremove: yes
-      register: apt_result
-
-    - name: Reboot
-      reboot:
-        reboot_timeout: 600
-      when: apt_result.changed and not ansible_check_mode
-
-    - name: Wait for node to be Ready
-      command: kubectl --kubeconfig {{ kubeconfig }} get node {{ k8s_node }} --no-headers
-      delegate_to: "{{ master }}"
-      register: node_state
-      until: "' Ready' in node_state.stdout and 'NotReady' not in node_state.stdout"
-      retries: 30
-      delay: 10
-      changed_when: false
-      when: not ansible_check_mode
-
-    - name: Check cgroup memory is still enabled
-      command: grep -q "cgroup_enable=memory" /boot/firmware/cmdline.txt
       changed_when: false
       check_mode: no
 
-    - name: Uncordon
-      command: kubectl --kubeconfig {{ kubeconfig }} uncordon {{ k8s_node }}
-      delegate_to: "{{ master }}"
-      when: not ansible_check_mode
+    - name: Count pending package changes (simulated)
+      shell: apt-get -s dist-upgrade | grep -c '^Inst' || true
+      register: pending
+      changed_when: false
+      check_mode: no
+
+    - name: Check for a reboot left over from an earlier run
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    # Patched nodes are left alone, so re-running is safe and causes no drain or reboot.
+    - name: Patch this node
+      when: pending.stdout | int > 0 or reboot_flag.stat.exists
+      block:
+        - name: Cordon and drain
+          command: >
+            kubectl --kubeconfig {{ kubeconfig }} drain {{ k8s_node }}
+            --ignore-daemonsets --delete-emptydir-data --timeout=300s
+          delegate_to: "{{ master }}"
+          when: not ansible_check_mode
+
+        - name: Upgrade packages
+          apt:
+            upgrade: dist
+            autoremove: yes
+          register: apt_result
+
+        - name: Reboot
+          reboot:
+            reboot_timeout: 600
+          when: (apt_result.changed or reboot_flag.stat.exists) and not ansible_check_mode
+
+        - name: Wait for node to be Ready
+          command: kubectl --kubeconfig {{ kubeconfig }} get node {{ k8s_node }} --no-headers
+          delegate_to: "{{ master }}"
+          register: node_state
+          until: "' Ready' in node_state.stdout and 'NotReady' not in node_state.stdout"
+          retries: 30
+          delay: 10
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Check cgroup memory is still enabled
+          command: grep -q "cgroup_enable=memory" /boot/firmware/cmdline.txt
+          changed_when: false
+          check_mode: no
+
+        - name: Uncordon
+          command: kubectl --kubeconfig {{ kubeconfig }} uncordon {{ k8s_node }}
+          delegate_to: "{{ master }}"
+          when: not ansible_check_mode
 
 - name: Upgrade control plane
   hosts: masters
@@ -90,17 +116,39 @@
       meta: end_host
       when: not (upgrade_master | default(false) | bool)
 
-    - name: Upgrade packages
+    - name: Retire the legacy Kubernetes apt repo (v1.29 signature rejected by Debian 13; k3s does not use it)
+      command: mv /etc/apt/sources.list.d/kubernetes.list /var/backups/kubernetes.list.disabled
+      args:
+        removes: /etc/apt/sources.list.d/kubernetes.list
+
+    - name: Refresh apt cache
       apt:
         update_cache: yes
+      changed_when: false
+      check_mode: no
+
+    - name: Count pending package changes (simulated)
+      shell: apt-get -s dist-upgrade | grep -c '^Inst' || true
+      register: pending
+      changed_when: false
+      check_mode: no
+
+    - name: Check for a reboot left over from an earlier run
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Upgrade packages
+      apt:
         upgrade: dist
         autoremove: yes
       register: apt_result
+      when: pending.stdout | int > 0
 
     - name: Reboot
       reboot:
         reboot_timeout: 600
-      when: apt_result.changed and not ansible_check_mode
+      when: (apt_result.changed | default(false) or reboot_flag.stat.exists) and not ansible_check_mode
 
     - name: Wait for API to be ready
       command: kubectl --kubeconfig {{ kubeconfig }} get --raw /readyz

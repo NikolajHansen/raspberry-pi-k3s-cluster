@@ -44,7 +44,7 @@
     kubeconfig: /etc/rancher/k3s/k3s.yaml
     # All vars must be set via ~/k3s-site.yml (loaded by k3s-ansible wrapper)
     master_ip: "{{ hostvars[groups['masters'][0]]['ansible_host'] }}"
-    k3s_version: "{{ k3s_version | default('v1.35.5+k3s1') }}"
+    k3s_version: "{{ k3s_version | default('v1.35.11+k3s1') }}"
   tasks:
     - name: Install K3s server
       shell: >
@@ -126,7 +126,7 @@
         --server https://{{ hostvars[groups['masters'][0]]['ansible_host'] }}:6443
         --token "{{ hostvars[groups['masters'][0]]['k3s_join_token'] }}"
       environment:
-        INSTALL_K3S_VERSION: "{{ hostvars[groups['masters'][0]]['k3s_version'] | default('v1.35.5+k3s1') }}"
+        INSTALL_K3S_VERSION: "{{ hostvars[groups['masters'][0]]['k3s_version'] | default('v1.35.11+k3s1') }}"
       args:
         creates: /usr/local/bin/k3s
 
