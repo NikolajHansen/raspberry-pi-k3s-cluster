@@ -46,6 +46,11 @@
       delegate_to: "{{ master }}"
       when: not ansible_check_mode
 
+    - name: Retire the legacy Kubernetes apt repo (v1.29 signature rejected by Debian 13; k3s does not use it)
+      command: mv /etc/apt/sources.list.d/kubernetes.list /var/backups/kubernetes.list.disabled
+      args:
+        removes: /etc/apt/sources.list.d/kubernetes.list
+
     - name: Upgrade packages
       apt:
         update_cache: yes
@@ -89,6 +94,11 @@
     - name: Skip unless explicitly requested
       meta: end_host
       when: not (upgrade_master | default(false) | bool)
+
+    - name: Retire the legacy Kubernetes apt repo (v1.29 signature rejected by Debian 13; k3s does not use it)
+      command: mv /etc/apt/sources.list.d/kubernetes.list /var/backups/kubernetes.list.disabled
+      args:
+        removes: /etc/apt/sources.list.d/kubernetes.list
 
     - name: Upgrade packages
       apt:
